@@ -407,7 +407,7 @@ impl Default for Workspace {
             windows: HashMap::new(),
             init_args: EmulatorInitArgs::default(),
             model: None,
-            scaling_algorithm: ScalingAlgorithm::Linear,
+            scaling_algorithm: ScalingAlgorithm::Sharp,
             pause_on_state_load: false,
             shared_dir: None,
             disassembly_labels: true,

@@ -16,16 +16,26 @@ use std::fmt::Display;
 use std::sync::Arc;
 use strum::EnumIter;
 
+/// Picture of a Macintosh Plus around the emulated screen (transparent PNG, drawn behind the screen)
+const MAC_FRAME_PNG: &[u8] = include_bytes!("../../assets/mac_plus_frame.png");
+
+/// Where the emulated screen sits in the frame picture: left, top, right, bottom as fractions
+/// of the picture's width and height.
+const MAC_FRAME_SCREEN: [f32; 4] = [0.104_29, 0.147_05, 0.868_57, 0.580_22];
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, EnumIter, Eq, PartialEq)]
 pub enum ScalingAlgorithm {
     Linear,
     NearestNeighbor,
+    /// Enlarged with nearest-neighbor by a whole factor first, then scaled smoothly: sharp
+    /// pixels without uneven pixel sizes at fractional scales
+    Sharp,
 }
 
 impl ScalingAlgorithm {
     fn texture_options(&self) -> egui::TextureOptions {
         match self {
-            Self::Linear => egui::TextureOptions::LINEAR,
+            Self::Linear | Self::Sharp => egui::TextureOptions::LINEAR,
             Self::NearestNeighbor => egui::TextureOptions::NEAREST,
         }
     }
@@ -36,6 +46,7 @@ impl Display for ScalingAlgorithm {
         match self {
             Self::Linear => write!(f, "Linear"),
             Self::NearestNeighbor => write!(f, "Nearest-Neighbor"),
+            Self::Sharp => write!(f, "Sharp"),
         }
     }
 }
@@ -49,6 +60,18 @@ pub struct FramebufferWidget {
     display_size: [u16; 2],
 
     response: Option<egui::Response>,
+
+    /// Draw the Macintosh frame around the screen (only for screens with the Plus' proportions)
+    pub frame_enabled: bool,
+    /// Show the screen in its real size: `real_diag_cm` of picture diagonal on a monitor
+    /// of `monitor_diag_in` inches (only with the frame)
+    pub real_size: bool,
+    /// Whole device pixels per emulated pixel (only with the frame)
+    pub pixel_perfect: bool,
+    sharp_k: usize,
+    pub real_diag_cm: f32,
+    pub monitor_diag_in: f32,
+    frame_texture: Option<egui::TextureHandle>,
 
     // Shader pipeline
     pub shader_enabled: bool,
@@ -68,8 +91,21 @@ impl FramebufferWidget {
                 egui::TextureOptions::NEAREST,
             ),
             response: None,
+            frame_enabled: true,
+            real_size: true,
+            pixel_perfect: true,
+            sharp_k: 5,
+            real_diag_cm: 20.0,
+            monitor_diag_in: 24.0,
+            frame_texture: crate::util::image::load_png_from_bytes_as_texture(
+                egui_ctx,
+                MAC_FRAME_PNG,
+                "mac_frame",
+            )
+            .map_err(|e| log::warn!("Cannot load Mac frame picture: {}", e))
+            .ok(),
             scale: 2.0,
-            scaling_algorithm: ScalingAlgorithm::Linear,
+            scaling_algorithm: ScalingAlgorithm::Sharp,
             display_size: [0, 0],
             shader_enabled: false,
             shader_pipeline: Arc::new(Mutex::new(None)),
@@ -95,7 +131,28 @@ impl FramebufferWidget {
         egui::Vec2::from(self.display_size()) / self.rect().size()
     }
 
+    /// Size of the whole frame picture in emulated pixels (at scale 1.0), if the frame is
+    /// to be drawn: it is enabled, loaded and the screen has the proportions it is made for.
+    fn frame_units(&self) -> Option<Vec2> {
+        let tex = self.frame_texture.as_ref()?;
+        if !self.frame_enabled || self.display_size[0] == 0 || self.display_size[1] == 0 {
+            return None;
+        }
+        let [l, t, r, b] = MAC_FRAME_SCREEN;
+        let tex_size = tex.size_vec2();
+        let screen_aspect = ((r - l) * tex_size.x) / ((b - t) * tex_size.y);
+        let display_aspect = f32::from(self.display_size[0]) / f32::from(self.display_size[1]);
+        if (screen_aspect / display_aspect - 1.0).abs() > 0.03 {
+            return None;
+        }
+        let width = f32::from(self.display_size[0]) / (r - l);
+        Some(Vec2::new(width, width * tex_size.y / tex_size.x))
+    }
+
     pub fn max_height(&self) -> f32 {
+        if let Some(units) = self.frame_units() {
+            return units.y * self.scale;
+        }
         f32::from(self.display_size[1]) * self.scale
     }
 
@@ -111,17 +168,29 @@ impl FramebufferWidget {
             }
         {
             self.display_size = [frame.width(), frame.height()];
-            self.viewport_texture.set(
-                egui::ColorImage::new(
-                    self.display_size.map(|i| i.into()),
-                    Vec::from_iter(
-                        frame
-                            .chunks_exact(4)
-                            .map(|c| egui::Color32::from_rgb(c[0], c[1], c[2])),
-                    ),
-                ),
-                self.scaling_algorithm.texture_options(),
+            let pixels = Vec::from_iter(
+                frame
+                    .chunks_exact(4)
+                    .map(|c| egui::Color32::from_rgb(c[0], c[1], c[2])),
             );
+            let image = if self.scaling_algorithm == ScalingAlgorithm::Sharp {
+                let k = self.sharp_k.clamp(1, 8);
+                let (w, h) = (usize::from(frame.width()), usize::from(frame.height()));
+                let mut big = Vec::with_capacity(w * h * k * k);
+                for y in 0..h {
+                    let row = &pixels[y * w..(y + 1) * w];
+                    let wide: Vec<egui::Color32> =
+                        row.iter().flat_map(|&p| std::iter::repeat_n(p, k)).collect();
+                    for _ in 0..k {
+                        big.extend_from_slice(&wide);
+                    }
+                }
+                egui::ColorImage::new([w * k, h * k], big)
+            } else {
+                egui::ColorImage::new(self.display_size.map(|i| i.into()), pixels)
+            };
+            self.viewport_texture
+                .set(image, self.scaling_algorithm.texture_options());
             self.frame = Some(frame);
         }
 
@@ -129,6 +198,9 @@ impl FramebufferWidget {
         if self.shader_enabled {
             self.trigger_crt_shader(ui);
         }
+
+        let frame_units = self.frame_units();
+        let frame_tex_id = self.frame_texture.as_ref().map(|t| t.id());
 
         // Choose which texture to display
         // Only use shader output if at least one shader pass is enabled
@@ -144,6 +216,78 @@ impl FramebufferWidget {
 
         let size = display_texture.size_vec2();
         let sized_texture = egui::load::SizedTexture::new(display_texture, size);
+
+        // With the frame: draw the picture of the Mac and put the screen where its tube is. The
+        // response (and so the mouse position for the guest) is that of the screen.
+        if let (Some(units), Some(frame_tex_id)) = (frame_units, frame_tex_id) {
+            // Scale at which the picture diagonal is `real_diag_cm` on this monitor
+            let real_scale = if self.real_size && !fullscreen {
+                ui.ctx().input(|i| i.viewport().monitor_size).map(|monitor| {
+                    let points_per_inch = monitor.length() / self.monitor_diag_in.max(1.0);
+                    let diag_px =
+                        f32::hypot(f32::from(self.display_size[0]), f32::from(self.display_size[1]));
+                    (self.real_diag_cm / 2.54 * points_per_inch) / diag_px
+                })
+            } else {
+                None
+            };
+            let scale = if fullscreen {
+                (ui.available_width() / units.x)
+                    .min(ui.available_height() / units.y)
+                    .max(0.05)
+            } else if let Some(real_scale) = real_scale {
+                real_scale
+            } else {
+                // Never larger than the room, so the whole Mac stays visible
+                self.scale
+                    .min(ui.available_width() / units.x)
+                    .min(ui.available_height() / units.y)
+                    .max(0.05)
+            };
+            let ppp = ui.ctx().pixels_per_point();
+            let (scale, snap_px) = if self.pixel_perfect {
+                // Whole device pixels per emulated pixel: crisp, evenly sized pixels
+                let n = if real_scale.is_some() && !fullscreen {
+                    (scale * ppp).round()
+                } else {
+                    (scale * ppp).floor()
+                }
+                .max(1.0);
+                self.sharp_k = n as usize;
+                (n / ppp, true)
+            } else {
+                (scale, false)
+            };
+            let (frame_rect, _) = ui.allocate_exact_size(units * scale, egui::Sense::hover());
+            let [l, t, r, b] = MAC_FRAME_SCREEN;
+            let screen_rect = egui::Rect::from_min_max(
+                frame_rect.min + Vec2::new(l * frame_rect.width(), t * frame_rect.height()),
+                frame_rect.min + Vec2::new(r * frame_rect.width(), b * frame_rect.height()),
+            );
+            let screen_rect = if snap_px {
+                let snap = |v: f32| (v * ppp).round() / ppp;
+                egui::Rect::from_min_size(
+                    egui::pos2(snap(screen_rect.min.x), snap(screen_rect.min.y)),
+                    screen_rect.size(),
+                )
+            } else {
+                screen_rect
+            };
+            let response = ui.put(
+                screen_rect,
+                egui::Image::new(sized_texture).fit_to_exact_size(screen_rect.size()),
+            );
+            // The picture of the Mac goes over the screen: its tube opening has rounded corners
+            ui.painter().image(
+                frame_tex_id,
+                frame_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+            self.response = Some(response.clone());
+            return response;
+        }
+
         let size = if fullscreen {
             ui.available_size()
         } else {
